@@ -13,6 +13,9 @@ Just click the boxes button in the generate tab, the rest is self explanatory. H
 
 Swarm's current bounding box support does not fully cover everything supported by ideogram 4.6. This extension monkey patches support in on top of swarm's own format, so bounding boxes created using this extension may not be compatible with vanilla swarm (for ideogram at least).
 
+"`background: your background text here`"
+on its own line sets the background prompt. The rest of the non-bounding box text is part of high level description.
+
 ## LLM Disclosure
 
 yep
