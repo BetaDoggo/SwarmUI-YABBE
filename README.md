@@ -1,41 +1,19 @@
 # Yet Another Bounding Box Extension
 
-Yet another bounding box extension for SwarmUI, YABBE for short. This one draws the boxes straight over the Generate tab's
-image, with no separate tab or canvas to keep in step. The boxes are SwarmUI's own `<bbox[x1,y1,x2,y2]:description>`
-prompt tags, so they are saved with each image and come back with **Reuse Parameters**.
+A generic bounding box extension where boxes are drawn in the generate tab. It uses swarm's prompt box formatting for the bounding boxes, so it's as close to native as you can get.
 
-YABBE only draws and edits the tags. SwarmUI turns them into each model's own format: it has one for MOSS Image,
-Ideogram 4, FLUX 3, Fibo 2 and Ming Image, and gives any other model its generic
-`{"bbox":[x1,y1,x2,y2],"desc":"..."}`. For such a model the image area warns that SwarmUI doesn't know it reads boxes.
 
-## Install
+## Usage
 
-Clone this repository into `SwarmUI/src/Extensions/` and restart SwarmUI:
+Just click the boxes button in the generate tab, the rest is self explanatory. Hovering over the button shows a preview of the boxes. ctrl+z and ctrl+d work as you would expect.
 
-```
-cd SwarmUI/src/Extensions
-git clone https://github.com/BetaDoggo/SwarmUI-YABBE
-```
+## Important Note
 
-After changing the C#, delete `SwarmUI/src/bin/extensions/SwarmExtensionSwarmUI-YABBE` before restarting.
-SwarmUI keeps the script and style in memory, so changes to them need a restart too.
+Swarm's current bounding box support does not fully cover everything supported by ideogram 4.6. This extension monkey patches support in on top of swarm's own format, so bounding boxes created using this extension may not be compatible with vanilla swarm (for ideogram at least).
 
-## Use
+## LLM Disclosure
 
-Click **Boxes** in the top right of the image area to draw; hovering it shows the boxes over the image.
-
-* **Drag** to draw a box, even inside another one. Shift keeps it square; Alt turns off snapping.
-* **Click** a box to pick it, then drag it or its handles. Its editor opens beside it with the box's description. Its
-  arrows move the box earlier or later in the prompt; put the background first.
-* Keys: arrows nudge, Delete removes, Ctrl+D duplicates, Tab picks the next box, Ctrl+Z and Ctrl+Shift+Z undo and redo,
-  and Esc deselects, then stops drawing.
-
-Every change goes into the prompt as it happens, and editing a tag in the prompt moves its box.
-
-## Status
-
-The canvas has been used in SwarmUI. Images were made with MOSS Image when YABBE still sent its own layout prompt; since
-it leaves the format to SwarmUI, no model has been tried with real images.
+yep
 
 ## License
 
