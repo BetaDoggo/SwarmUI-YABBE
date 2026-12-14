@@ -14,7 +14,7 @@ public class YabbeExtension : Extension
     {
         ExtensionName = "Yet Another Bounding Box Extension";
         Description = "YABBE: draw bounding boxes for MOSS Image, Ideogram and other models that read them straight over the Generate tab's image.";
-        License = "GPL-3.0";
+        License = "MIT";
         ScriptFiles.Add("Assets/yabbe.js");
         StyleSheetFiles.Add("Assets/yabbe.css");
     }
