@@ -913,7 +913,6 @@ class YabbeCanvas {
         this.numLabel.textContent = this.selected + 1;
         this.numLabel.style.background = this.colorOf(box, this.selected);
         this.numLabel.style.color = yabbeInk(this.colorOf(box, this.selected));
-        this.kinds.style.display = ideogram || box.label != 'object' ? '' : 'none';
         for (let kind of this.kinds.querySelectorAll('button')) {
             kind.classList.toggle('yabbe-kind-on', kind.dataset.kind == box.label);
         }
@@ -936,19 +935,17 @@ class YabbeCanvas {
             warnings.push('A text box needs the words to write.');
         }
         if (!ideogram && (box.label != 'object' || box.palette.length > 0)) {
-            warnings.push('Only Ideogram reads text boxes and colors. Other models refuse them.');
+            warnings.push("Only Ideogram reads text boxes and colors. This model gets the marks as words in the box's description.");
         }
         this.warn.textContent = warnings.join(' ');
         this.warn.style.display = warnings.length ? '' : 'none';
-        this.renderPalette(box, ideogram);
+        this.renderPalette(box);
         this.backButton.disabled = this.selected == 0;
         this.frontButton.disabled = this.selected == this.boxes.length - 1;
         this.positionEditor(box);
     }
 
-    renderPalette(box, ideogram) {
-        this.paletteRow.style.display = ideogram || box.palette.length > 0 ? '' : 'none';
-        this.paletteLabel.style.display = this.paletteRow.style.display;
+    renderPalette(box) {
         this.paletteRow.innerHTML = '';
         box.palette.forEach((color, i) => {
             let swatch = document.createElement('button');

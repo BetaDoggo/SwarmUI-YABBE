@@ -23,10 +23,6 @@ public class YabbeExtension : Extension
     /// <summary>The metadata key the caption Ideogram was sent is saved under.</summary>
     public const string CaptionMetaKey = "ideogram_caption";
 
-    /// <summary>A box whose description starts with a mark, which only Ideogram's caption has a place for. Marks come first,
-    /// so the first one is enough.</summary>
-    static readonly Regex MarkedBox = new(@"<bbox\[[^\]]*\]:\s*\[(object\]|text\s|palette\s)", RegexOptions.IgnoreCase);
-
     /// <summary>Ideogram 4 elements in its JSON caption's key order, y1,x1,y2,x2 on a 0 to 1000 grid, marked for
     /// <see cref="WrapCaptions"/>. Palettes are its uppercase hex colors, up to 5 an element.</summary>
     public static T2IBoundingBoxFormat IdeogramCaption = T2IBoundingBoxFormat.Register(new() { ID = "ideogram-4-caption", Format = (box, prompt, width, height, index) =>
@@ -67,7 +63,6 @@ public class YabbeExtension : Extension
     {
         T2IModelClassSorter.CompatIdeogram4.BoundingBoxFormat = IdeogramCaption;
         API.RegisterAPICall(YabbeFormats, false, Permissions.FundamentalGenerateTabAccess);
-        WorkflowGenerator.AddStep(RefuseMarks, -100);
         // After every stage has encoded its prompts.
         WorkflowGenerator.AddStep(WrapCaptions, 1000);
     }
@@ -85,25 +80,6 @@ public class YabbeExtension : Extension
             }
         }
         return new() { ["formats"] = formats };
-    }
-
-    /// <summary>Refuses text boxes, palettes and <c>[object]</c> marks on a model other than Ideogram, which would read them
-    /// as words. Boxes on an Ideogram edit pass: its documented instruction caption has none, but neither Ideogram's
-    /// pipeline nor ComfyUI refuses a box caption with references.</summary>
-    static void RefuseMarks(WorkflowGenerator g)
-    {
-        string prompts = $"{g.UserInput.Get(T2IParamTypes.Prompt, "")}\n{g.UserInput.Get(T2IParamTypes.NegativePrompt, "")}";
-        if (!MarkedBox.IsMatch(prompts))
-        {
-            return;
-        }
-        foreach (T2IModel model in new[] { g.UserInput.Get(T2IParamTypes.Model), g.UserInput.Get(T2IParamTypes.RefinerModel, null) })
-        {
-            if (model is not null && model.ModelClass?.CompatClass?.BoundingBoxFormat != IdeogramCaption)
-            {
-                throw new SwarmUserErrorException($"Text boxes, box colors and [object] marks only work with Ideogram, not {model.ModelClass?.Name ?? model.Name}. Make them plain boxes, or use an Ideogram model.");
-            }
-        }
     }
 
     /// <summary>Gathers the Ideogram elements SwarmUI wrote into each encoded prompt into one caption, and saves the captions

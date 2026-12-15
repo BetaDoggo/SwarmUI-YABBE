@@ -10,7 +10,7 @@ Just click the boxes button in the generate tab, the rest is self explanatory. H
 
 ## Important Note
 
-Swarm's current bounding box support does not fully cover everything supported by ideogram 4.6. This extension monkey patches support in on top of swarm's own format: for Ideogram, the boxes and the rest of the prompt are sent as Ideogram's JSON caption, and the box editor gets text boxes and colors. Every other model gets plain boxes in swarm's own format, and refuses text or color marks with an error.
+Swarm's current bounding box support does not fully cover everything supported by ideogram 4.6. This extension monkey patches support in on top of swarm's own format: for Ideogram, the boxes and the rest of the prompt are sent as Ideogram's JSON caption, with real text boxes and colors. Every other model gets the boxes in swarm's own format, with any text or color marks as words in the box's description.
 
 Plain boxes are normal swarm tags, and work the same without this extension. Ideogram prompts made with it may not be compatible with vanilla swarm, though: there, Ideogram gets swarm's bare elements instead of the caption, `[text "..."]` and `[palette ...]` marks end up as words in the box descriptions, and a `background:` line stays plain prompt text.
 
