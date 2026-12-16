@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
@@ -17,20 +18,22 @@ namespace Yabbe;
 /// and background, and the boxes as its elements, objects or text with optional palettes.</summary>
 public class YabbeExtension : Extension
 {
-    /// <summary>First key of each Ideogram element SwarmUI writes into the prompt, until <see cref="WrapCaptions"/> gathers them.</summary>
-    const string ElementMarker = "{\"__ideogram_item__\":";
+    /// <summary>Identifies elements inserted by this process, even in a prompt that contains other JSON.</summary>
+    const string ElementMarkerKey = "__ideogram_item__";
+    static readonly string ElementMarkerValue = Guid.NewGuid().ToString("N");
+    static readonly string ElementMarker = $"{{\"{ElementMarkerKey}\":\"{ElementMarkerValue}\"";
 
     /// <summary>The metadata key the caption Ideogram was sent is saved under.</summary>
     public const string CaptionMetaKey = "ideogram_caption";
 
     /// <summary>Ideogram 4 elements in its JSON caption's key order, y1,x1,y2,x2 on a 0 to 1000 grid, marked for
     /// <see cref="WrapCaptions"/>. Palettes are its uppercase hex colors, up to 5 an element.</summary>
-    public static T2IBoundingBoxFormat IdeogramCaption = T2IBoundingBoxFormat.Register(new() { ID = "ideogram-4-caption", Format = (box, prompt, width, height, index) =>
+    public static readonly T2IBoundingBoxFormat IdeogramCaption = T2IBoundingBoxFormat.Register(new() { ID = "ideogram-4-caption", Format = (box, prompt, width, height, index) =>
     {
         Marks marks = Marks.Parse(prompt);
         JObject item = new()
         {
-            ["__ideogram_item__"] = 1,
+            [ElementMarkerKey] = ElementMarkerValue,
             ["type"] = marks.Text is null ? "obj" : "text",
             ["bbox"] = T2IBoundingBoxFormat.ToYxyx1000(box)
         };
@@ -69,7 +72,7 @@ public class YabbeExtension : Extension
 
     [API.APIDescription("The bounding box format of each model class that has one, by compat class ID.",
         "\"formats\": {\"moss-image\": \"moss-image\", \"ideogram-4\": \"ideogram-4-caption\"}")]
-    public static async Task<JObject> YabbeFormats(Session session)
+    public static Task<JObject> YabbeFormats(Session session)
     {
         JObject formats = [];
         foreach (T2IModelCompatClass compat in T2IModelClassSorter.CompatClasses.Values)
@@ -79,7 +82,7 @@ public class YabbeExtension : Extension
                 formats[compat.ID] = compat.BoundingBoxFormat.ID;
             }
         }
-        return new() { ["formats"] = formats };
+        return Task.FromResult(new JObject { ["formats"] = formats });
     }
 
     /// <summary>Gathers the Ideogram elements SwarmUI wrote into each encoded prompt into one caption, and saves the captions
@@ -89,21 +92,19 @@ public class YabbeExtension : Extension
         List<string> captions = [];
         foreach (JProperty node in g.Workflow.Properties())
         {
-            if (node.Value["inputs"] is not JObject inputs)
+            // SwarmUI routes Ideogram conditioning through this node. The marker identifies its formatted boxes.
+            if (node.Value["class_type"]?.Value<string>() != "SwarmTextEncodeAdvanced"
+                || node.Value["inputs"] is not JObject inputs
+                || inputs["prompt"] is not JValue { Type: JTokenType.String, Value: string text }
+                || !text.Contains(ElementMarker, StringComparison.Ordinal))
             {
                 continue;
             }
-            foreach (JProperty input in inputs.Properties())
+            string caption = WrapIdeogram(text);
+            inputs["prompt"] = caption;
+            if (!captions.Contains(caption))
             {
-                if (input.Value.Type == JTokenType.String && input.Value.Value<string>() is string text && text.Contains(ElementMarker))
-                {
-                    string caption = WrapIdeogram(text);
-                    input.Value = caption;
-                    if (!captions.Contains(caption))
-                    {
-                        captions.Add(caption);
-                    }
-                }
+                captions.Add(caption);
             }
         }
         // one caption in most workflows; a negative prompt with boxes, or a refiner with another prompt, gives more
@@ -117,48 +118,46 @@ public class YabbeExtension : Extension
         }
     }
 
-    /// <summary>The marked elements in <paramref name="text"/>, without the mark, and the text around them.</summary>
-    static (JArray Elements, string Remainder) Elements(string text)
+    /// <summary>Converts marked boxes into an Ideogram caption, preserving the structure of an existing JSON object.</summary>
+    public static string WrapIdeogram(string text)
     {
         JArray elements = [];
         StringBuilder rest = new();
+        StringBuilder own = text.TrimStart().StartsWith('{') ? new() : null;
         int at = 0;
         while (true)
         {
             int start = text.IndexOf(ElementMarker, at, StringComparison.Ordinal);
             if (start == -1)
             {
-                rest.Append(text[at..]);
+                rest.Append(text.AsSpan(at));
+                own?.Append(text.AsSpan(at));
                 break;
             }
-            rest.Append(text[at..start]);
+            rest.Append(text.AsSpan(at, start - at));
+            own?.Append(text.AsSpan(at, start - at));
             int end = ObjectEnd(text, start);
-            JObject element = JObject.Parse(text[start..end]);
-            element.Remove("__ideogram_item__");
+            using JsonTextReader reader = new(new StringReader(text[start..end])) { DateParseHandling = DateParseHandling.None };
+            JObject element = JObject.Load(reader);
+            element.Remove(ElementMarkerKey);
             elements.Add(element);
+            own?.Append(element.ToString(Formatting.None));
             at = end;
         }
-        return (elements, rest.ToString());
-    }
-
-    /// <summary>Ideogram's JSON caption for text with marked elements in it: a line of it that starts <c>background:</c> is
-    /// the background, its other words the high level description. A prompt that is a JSON caption already, its elements
-    /// written as boxes, keeps its own shape: only the marks come out.</summary>
-    public static string WrapIdeogram(string text)
-    {
-        (JArray elements, string rest) = Elements(text);
-        if (rest.TrimStart().StartsWith('{'))
+        if (own is not null)
         {
-            StringBuilder own = new();
-            int at = 0, i = 0;
-            while (text.IndexOf(ElementMarker, at, StringComparison.Ordinal) is int start && start != -1)
+            string candidate = own.ToString();
+            try
             {
-                own.Append(text[at..start]).Append(elements[i++].ToString(Formatting.None));
-                at = ObjectEnd(text, start);
+                using var parsed = System.Text.Json.JsonDocument.Parse(candidate);
+                return candidate;
             }
-            return own.Append(text[at..]).ToString();
+            catch (System.Text.Json.JsonException)
+            {
+                // A regular prompt can start with a brace, too.
+            }
         }
-        List<string> lines = [.. rest.Split('\n').Select(line => Regex.Replace(line, @"\s+", " ").Trim()).Where(line => line.Length > 0)];
+        List<string> lines = [.. rest.ToString().Split('\n').Select(line => Regex.Replace(line, @"\s+", " ").Trim()).Where(line => line.Length > 0)];
         static bool isBackground(string line) => line.StartsWith("background:", StringComparison.OrdinalIgnoreCase);
         string background = string.Join(" ", lines.Where(isBackground).Select(line => line["background:".Length..].Trim()));
         string description = string.Join(" ", lines.Where(line => !isBackground(line)));
@@ -264,7 +263,7 @@ public class YabbeExtension : Extension
                     {
                         throw new SwarmUserErrorException($"A text box's words must be in double quotes, as [text \"OPEN\"], in: {description}");
                     }
-                    string words = JToken.Parse(rest[..quoteEnd]).Value<string>();
+                    string words = JsonConvert.DeserializeObject<string>(rest[..quoteEnd]);
                     rest = rest[quoteEnd..].TrimStart();
                     if (!rest.StartsWith(']'))
                     {

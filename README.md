@@ -6,6 +6,8 @@ A generic bounding box extension where boxes are drawn in the generate tab. It u
 
 Just click the boxes button in the generate tab, the rest is self explanatory. Hovering over the button shows a preview of the boxes. While drawing, ctrl+z and ctrl+d work as you would expect: ctrl+z undoes box changes (it's separate from the prompt box's own undo) and ctrl+d duplicates the selected box. They don't apply while you're typing in the box editor.
 
+With the canvas focused, Page Up and Page Down select boxes. An empty object box is a draft. Add a description so SwarmUI can use it for generation.
+
 ![YABBE's boxes over a finished image, and its box editor](preview.png)
 
 ## Important Note

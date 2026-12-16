@@ -32,6 +32,10 @@
     pointer-events: auto;
     cursor: crosshair;
 }
+.yabbe-stage:focus-visible {
+    outline: 2px solid var(--text, #e4e4e4);
+    outline-offset: 3px;
+}
 .yabbe-canvas {
     position: absolute;
     inset: 0;

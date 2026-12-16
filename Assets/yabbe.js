@@ -71,12 +71,17 @@ class YabbeTags {
                 break;
             }
             pattern.lastIndex = end;
-            let nums = match[1].split(',').map(v => parseFloat(v));
+            let nums = match[1].split(',').map(v => {
+                let coordinate = v.trim();
+                return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(coordinate) ? Number(coordinate) : NaN;
+            });
             if (nums.length != 4 || nums.some(v => !isFinite(v) || v < 0 || v > 1) || nums[0] >= nums[2] || nums[1] >= nums[3]) {
                 continue;
             }
             let box = new YabbeBox(...nums);
-            this.readMarks(prompt.substring(start + match[0].length, end - 1), box);
+            let description = prompt.substring(start + match[0].length, end - 1);
+            this.readMarks(description, box);
+            box.source = { tag: prompt.slice(start, end), coordinates: match[1], description, original: box.clone() };
             found.push({ start: start, end: end, box: box });
         }
         return found;
@@ -121,7 +126,7 @@ class YabbeTags {
                 if (colors.some(c => !/^#[0-9a-f]{6}$/i.test(c))) {
                     break;
                 }
-                box.palette = colors.map(c => c.toLowerCase());
+                box.palette.push(...colors.map(c => c.toLowerCase()));
                 rest = rest.substring(close + 1);
             }
             else {
@@ -132,16 +137,42 @@ class YabbeTags {
         box.caption = rest.trim();
     }
 
-    static coord(v) {
-        return (Math.round(Math.min(1, Math.max(0, v)) * 1000) / 1000).toFixed(3);
-    }
-
     /** A caption can't hold < or >, which would end the tag. */
     static cleanCaption(text) {
         return text.replace(/[<>]/g, '').replace(/\s*\n\s*/g, ' ');
     }
 
+    /** Three decimals by default, with extra digits only if rounding would collapse an axis. */
+    static roundAxis(start, end) {
+        let min = Math.max(0, start);
+        let max = Math.min(1, end);
+        for (let digits = 3; digits <= 12; digits++) {
+            let roundedMin = Number(min.toFixed(digits));
+            let roundedMax = Number(max.toFixed(digits));
+            if (roundedMin < roundedMax) {
+                return [roundedMin, roundedMax];
+            }
+        }
+        return [min, max];
+    }
+
     static write(box) {
+        let source = box.source, original = source?.original;
+        let sameGeometry = original && ['x1', 'y1', 'x2', 'y2'].every(edge => box[edge] === original[edge]);
+        let sameDescription = original && box.label === original.label && box.text === original.text
+            && box.caption === original.caption && box.palette.join(' ') === original.palette.join(' ');
+        if (sameGeometry && sameDescription) {
+            return source.tag;
+        }
+        let position = source?.coordinates;
+        if (!sameGeometry) {
+            let [x1, x2] = this.roundAxis(box.x1, box.x2);
+            let [y1, y2] = this.roundAxis(box.y1, box.y2);
+            position = [x1, y1, x2, y2].join(',');
+        }
+        if (sameDescription) {
+            return `<bbox[${position}]:${source.description}>`;
+        }
         let marks = '';
         if (box.label == 'text') {
             marks += `[text ${JSON.stringify(box.text).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')}] `;
@@ -149,30 +180,36 @@ class YabbeTags {
         if (box.palette.length > 0) {
             marks += `[palette ${box.palette.join(' ')}] `;
         }
-        return `<bbox[${this.coord(box.x1)},${this.coord(box.y1)},${this.coord(box.x2)},${this.coord(box.y2)}]:${marks}${this.cleanCaption(box.caption).trim()}>`;
+        return `<bbox[${position}]:${marks}${this.cleanCaption(box.caption).trim()}>`;
     }
 
-    /** The prompt with its tags (`slots`, from find) replaced by `boxes` in order: extra boxes go at the end, one to a line, and
-     * slots left over are taken out. */
+    /** Reuses the spans of surviving boxes, in the requested order. Text between tags stays intact. */
     static apply(prompt, slots, boxes) {
+        let existing = new Set(slots.map(slot => slot.box));
+        let surviving = new Set(boxes);
+        let retainedSlots = slots.filter(slot => surviving.has(slot.box));
+        let replacements = new Map(), pending = [], next = 0;
+        for (let box of boxes) {
+            pending.push(this.write(box));
+            if (existing.has(box)) {
+                replacements.set(retainedSlots[next++], pending.join('\n'));
+                pending = [];
+            }
+        }
         let out = '', at = 0;
-        slots.forEach((slot, i) => {
-            out += prompt.substring(at, slot.start);
+        for (let slot of slots) {
+            let replacement = replacements.get(slot);
+            let segment = prompt.slice(at, slot.start);
+            if (replacement === undefined && /\S$/.test(segment || out) && /^\S/.test(prompt[slot.end] ?? '')) {
+                // An inline tag can be the only separator between two words.
+                replacement = ' ';
+            }
+            out += segment + (replacement ?? '');
             at = slot.end;
-            if (i < boxes.length) {
-                out += this.write(boxes[i]);
-            }
-            else {
-                out = out.replace(/[ \t]*(\r?\n)?[ \t]*$/, '');
-                if (out == '') {
-                    at += prompt.substring(at).length - prompt.substring(at).trimStart().length;
-                }
-            }
-        });
-        out += prompt.substring(at);
-        for (let i = slots.length; i < boxes.length; i++) {
-            out = out.trimEnd();
-            out += (out ? '\n' : '') + this.write(boxes[i]);
+        }
+        out += prompt.slice(at);
+        if (pending.length > 0) {
+            out += (out && !out.endsWith('\n') ? '\n' : '') + pending.join('\n');
         }
         return out;
     }
@@ -251,6 +288,9 @@ class YabbeCanvas {
     build() {
         this.root = createDiv('yabbe_root', 'yabbe-root');
         this.stage = createDiv(null, 'yabbe-stage');
+        this.stage.tabIndex = -1;
+        this.stage.setAttribute('role', 'group');
+        this.stage.setAttribute('aria-label', 'Bounding box canvas');
         this.canvas = createDiv(null, 'yabbe-canvas');
         this.canvasLabel = createDiv(null, 'yabbe-canvas-label');
         this.canvas.append(this.canvasLabel);
@@ -263,6 +303,7 @@ class YabbeCanvas {
         this.stage.addEventListener('pointermove', e => this.onPointerMove(e));
         this.stage.addEventListener('pointerup', e => this.onPointerUp(e));
         this.stage.addEventListener('pointercancel', e => this.onPointerUp(e));
+        this.stage.addEventListener('lostpointercapture', e => this.onPointerUp(e));
         this.stage.addEventListener('dblclick', e => {
             e.stopPropagation();
             if (this.active && this.selected >= 0) {
@@ -314,7 +355,7 @@ class YabbeCanvas {
         editor.innerHTML = `
             <div class="yabbe-editor-head">
                 <span class="yabbe-editor-num"></span>
-                <div class="yabbe-kinds" role="radiogroup">
+                <div class="yabbe-kinds" role="group" aria-label="Box type">
                     <button type="button" data-kind="object" title="Anything that isn't text">${YabbeIcons.object}Object</button>
                     <button type="button" data-kind="text" title="Words written in the image">${YabbeIcons.text}Text</button>
                 </div>
@@ -331,7 +372,6 @@ class YabbeCanvas {
         this.wordsInput = editor.querySelector('.yabbe-words');
         this.captionInput = editor.querySelector('.yabbe-caption');
         this.warn = editor.querySelector('.yabbe-warn');
-        this.paletteLabel = editor.querySelector('.yabbe-palette-label');
         this.paletteRow = editor.querySelector('.yabbe-palette');
         this.numLabel = editor.querySelector('.yabbe-editor-num');
         editor.querySelector('.yabbe-editor-head').append(this.button('yabbe-close', '&times;', 'Close (Esc)', () => this.select(-1)));
@@ -418,6 +458,10 @@ class YabbeCanvas {
     /** Runs a change to the boxes and writes it to the prompt, as an undo step. */
     change(action, group = null, within = Infinity) {
         let before = this.promptBox.value;
+        if (this.drag || before !== this.lastPrompt) {
+            this.readPrompt();
+            return;
+        }
         action();
         this.writePrompt();
         this.commit(before, group, within);
@@ -448,6 +492,10 @@ class YabbeCanvas {
     }
 
     restore(from, to) {
+        if (this.drag || this.promptBox.value !== this.lastPrompt) {
+            this.readPrompt();
+            return;
+        }
         if (from.length == 0) {
             return;
         }
@@ -472,10 +520,17 @@ class YabbeCanvas {
 
     setActive(active) {
         this.active = active;
+        this.stage.tabIndex = active ? 0 : -1;
         if (!active) {
+            if (this.stage.contains(document.activeElement) || this.editor.contains(document.activeElement)) {
+                this.toggleButton.focus({ preventScroll: true });
+            }
             this.select(-1);
         }
         this.root.classList.toggle('yabbe-active', active);
+        if (active) {
+            this.stage.focus({ preventScroll: true });
+        }
         this.render();
     }
 
@@ -484,7 +539,7 @@ class YabbeCanvas {
             this.lastChange = null;
         }
         if (i < 0 && this.editor.contains(document.activeElement)) {
-            document.activeElement.blur();
+            this.stage.focus({ preventScroll: true });
         }
         this.selected = i;
         this.render(true);
@@ -531,7 +586,8 @@ class YabbeCanvas {
     }
 
     onKey(e) {
-        if (!this.active || !this.root.classList.contains('yabbe-shown')) {
+        if (!this.active || this.drag || !this.root.classList.contains('yabbe-shown')
+            || (!this.root.contains(e.target) && !this.editor.contains(e.target))) {
             return;
         }
         let typing = e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]');
@@ -567,8 +623,10 @@ class YabbeCanvas {
             let step = e.shiftKey ? 0.01 : 0.001;
             this.nudge(e.key == 'ArrowLeft' ? -step : e.key == 'ArrowRight' ? step : 0, e.key == 'ArrowUp' ? -step : e.key == 'ArrowDown' ? step : 0);
         }
-        else if (e.key == 'Tab' && this.boxes.length > 0) {
-            this.select((this.selected + (e.shiftKey ? this.boxes.length - 1 : 1)) % this.boxes.length);
+        else if (e.target === this.stage && (e.key === 'PageUp' || e.key === 'PageDown') && this.boxes.length > 0) {
+            let count = this.boxes.length;
+            let next = e.key === 'PageDown' ? this.selected + 1 : (this.selected < 0 ? count - 1 : this.selected - 1);
+            this.select((next + count) % count);
         }
         else {
             handled = false;
@@ -603,24 +661,24 @@ class YabbeCanvas {
     /** The selected box moves under the pointer. Anywhere else a drag draws a new box, even over another box, and a click
      * selects the box there. */
     onPointerDown(e) {
-        if (!this.active || e.button != 0) {
+        if (!this.active || this.drag || e.button != 0) {
             return;
         }
         e.preventDefault();
-        // preventDefault keeps the focus where it was, which would keep keys going to the editor's fields
-        if (this.editor.contains(document.activeElement)) {
-            document.activeElement.blur();
-        }
+        this.readPrompt();
+        this.stage.focus({ preventScroll: true });
         this.stage.setPointerCapture(e.pointerId);
         let [x, y] = this.point(e);
         let handle = e.target.dataset?.handle;
         let sel = this.boxes[this.selected];
-        if (handle || sel?.contains(x, y)) {
-            this.drag = { type: handle ? 'resize' : 'move', handle: handle, x: x, y: y, start: sel.clone(), before: this.promptBox.value, moved: false };
+        if (sel && (handle || sel.contains(x, y))) {
+            this.drag = { type: handle ? 'resize' : 'move', handle: handle, x: x, y: y, start: sel.clone(), moved: false };
         }
         else {
             this.drag = { type: 'draw', x: x, y: y, moved: false, under: this.boxAt(x, y) };
         }
+        this.drag.before = this.lastPrompt;
+        this.drag.pointerId = e.pointerId;
         this.root.classList.add('yabbe-dragging');
     }
 
@@ -678,6 +736,9 @@ class YabbeCanvas {
             return;
         }
         let d = this.drag;
+        if (e.pointerId !== d.pointerId) {
+            return;
+        }
         let [x, y] = this.point(e);
         x = Math.max(0, Math.min(1, x));
         y = Math.max(0, Math.min(1, y));
@@ -737,13 +798,18 @@ class YabbeCanvas {
 
     onPointerUp(e) {
         let d = this.drag;
-        if (!d) {
+        if (!d || e.pointerId !== d.pointerId) {
             return;
         }
         this.drag = null;
         this.root.classList.remove('yabbe-dragging');
         this.showGuides(null, null);
         this.draft.style.display = 'none';
+        if (e.type !== 'pointerup' || this.promptBox.value !== d.before) {
+            this.lastPrompt = null;
+            this.readPrompt();
+            return;
+        }
         if (d.type == 'draw') {
             let r = d.rect;
             if (d.moved && r && (r[2] - r[0]) * this.frame.width >= 8 && (r[3] - r[1]) * this.frame.height >= 8) {
@@ -869,7 +935,7 @@ class YabbeCanvas {
         this.status.title = !format ? noFormat : `${model} reads the boxes.`;
         this.hint.textContent = count == 0 ? 'Drag on the image to draw a box. Put the background first, then what stands in front of it.'
             : this.selected >= 0 ? 'Drag the box to move it · Arrows nudge · Del removes · Ctrl+D duplicates · Esc deselects'
-            : 'Drag to draw, even inside a box · Click a box to pick it · Shift: square · Alt: no snapping · Esc when done';
+            : 'Drag to draw · Click or use Page Up / Page Down to select · Shift: square · Alt: no snapping';
         this.root.classList.toggle('yabbe-has', count > 0);
         this.boxLayer.classList.toggle('yabbe-has-selection', this.selected >= 0 && this.active);
         while (this.boxLayer.children.length > count) {
@@ -897,7 +963,7 @@ class YabbeCanvas {
                 kind.innerHTML = box.label == 'object' ? '' : YabbeIcons[box.label];
             }
             let label = box.label == 'text' && box.text ? `\u201c${box.text.replaceAll('\n', ' ')}\u201d ${box.caption}` : box.caption;
-            elem.querySelector('.yabbe-label').textContent = label.trim() || 'no description';
+            elem.querySelector('.yabbe-label').textContent = label.trim() || (box.palette.length ? 'Colors only' : 'Draft');
         });
         this.renderEditor(rebuildEditor);
     }
@@ -914,7 +980,9 @@ class YabbeCanvas {
         this.numLabel.style.background = this.colorOf(box, this.selected);
         this.numLabel.style.color = yabbeInk(this.colorOf(box, this.selected));
         for (let kind of this.kinds.querySelectorAll('button')) {
-            kind.classList.toggle('yabbe-kind-on', kind.dataset.kind == box.label);
+            let selected = kind.dataset.kind === box.label;
+            kind.classList.toggle('yabbe-kind-on', selected);
+            kind.setAttribute('aria-pressed', selected);
         }
         this.wordsInput.style.display = box.label == 'text' ? '' : 'none';
         this.captionInput.placeholder = box.label == 'text' ? 'How the words look: lettering, color, surface' : "What's in this box";
@@ -933,6 +1001,10 @@ class YabbeCanvas {
         }
         if (box.label == 'text' && !box.text) {
             warnings.push('A text box needs the words to write.');
+        }
+        if (box.label === 'object' && !YabbeTags.cleanCaption(box.caption).trim() && box.palette.length === 0
+            && !box.source?.description.trim()) {
+            warnings.push('Add a description to use this draft box in generation.');
         }
         if (!ideogram && (box.label != 'object' || box.palette.length > 0)) {
             warnings.push("Only Ideogram reads text boxes and colors. This model gets the marks as words in the box's description.");
