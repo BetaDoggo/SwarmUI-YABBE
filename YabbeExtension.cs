@@ -1,6 +1,8 @@
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using FreneticUtilities.FreneticExtensions;
+using FreneticUtilities.FreneticToolkit;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SwarmUI.Accounts;
@@ -15,25 +17,58 @@ namespace Yabbe;
 /// <summary>Draws bounding boxes over the Generate tab's image. The page writes them into the prompt as SwarmUI's own
 /// <c>&lt;bbox[x1,y1,x2,y2]:description&gt;</c> tags, which SwarmUI turns into each model's own format. For Ideogram 4 it
 /// writes the model's JSON caption instead of SwarmUI's bare elements: the rest of the prompt as its high level description
-/// and background, and the boxes as its elements, objects or text with optional palettes.</summary>
+/// and background, and the boxes as its elements, objects or text with optional palettes. For MOSS Image it writes the
+/// model's layout prompt the same way, with characters too. <see cref="NativeBoxes"/> turns that off.</summary>
 public class YabbeExtension : Extension
 {
-    /// <summary>Identifies elements inserted by this process, even in a prompt that contains other JSON.</summary>
+    /// <summary>First key of an Ideogram element, until <see cref="WrapLayouts"/> gathers them.</summary>
     const string ElementMarkerKey = "__ideogram_item__";
-    static readonly string ElementMarkerValue = Guid.NewGuid().ToString("N");
-    static readonly string ElementMarker = $"{{\"{ElementMarkerKey}\":\"{ElementMarkerValue}\"";
+
+    /// <summary>First key of a MOSS Image item, until <see cref="WrapLayouts"/> gathers them.</summary>
+    const string MossMarkerKey = "__moss_item__";
+
+    /// <summary>Identifies elements inserted by this process, even in a prompt that contains other JSON.</summary>
+    static readonly string MarkerValue = Guid.NewGuid().ToString("N");
+
+    /// <summary>How each Ideogram element starts.</summary>
+    static readonly string ElementMarker = $"{{\"{ElementMarkerKey}\":\"{MarkerValue}\"";
+
+    /// <summary>How each MOSS Image item starts.</summary>
+    static readonly string MossMarker = $"{{\"{MossMarkerKey}\":\"{MarkerValue}\"";
+
+    /// <summary>A box whose description starts with a mark. Marks come first, so the first one is enough.</summary>
+    static readonly Regex MarkedBox = new(@"^bbox\[[^\]]*\]:\s*\[(character\]|object\]|text\s|palette\s)", RegexOptions.IgnoreCase);
+
+    /// <summary>The parameter group of <see cref="NativeBoxes"/>.</summary>
+    public static T2IParamGroup Group;
+
+    /// <summary>Whether to send plain SwarmUI boxes, in SwarmUI's own format for the model.</summary>
+    public static T2IRegisteredParam<bool> NativeBoxes;
+
+    /// <summary><see cref="NativeBoxes"/> for the workflow being generated on this thread, since a box format isn't told which
+    /// workflow it's for. Set by <see cref="Prepare"/> at the start of every workflow.</summary>
+    [ThreadStatic]
+    static bool Native;
 
     /// <summary>The metadata key the caption Ideogram was sent is saved under.</summary>
     public const string CaptionMetaKey = "ideogram_caption";
 
     /// <summary>Ideogram 4 elements in its JSON caption's key order, y1,x1,y2,x2 on a 0 to 1000 grid, marked for
-    /// <see cref="WrapCaptions"/>. Palettes are its uppercase hex colors, up to 5 an element.</summary>
+    /// <see cref="WrapLayouts"/>. Palettes are its uppercase hex colors, up to 5 an element.</summary>
     public static readonly T2IBoundingBoxFormat IdeogramCaption = T2IBoundingBoxFormat.Register(new() { ID = "ideogram-4-caption", Format = (box, prompt, width, height, index) =>
     {
+        if (Native)
+        {
+            return T2IBoundingBoxFormat.Ideogram4.Format(box, prompt, width, height, index);
+        }
         Marks marks = Marks.Parse(prompt);
+        if (marks.Character)
+        {
+            throw new SwarmUserErrorException($"Ideogram has no character boxes, only objects and text. Make this an object box: {prompt}");
+        }
         JObject item = new()
         {
-            [ElementMarkerKey] = ElementMarkerValue,
+            [ElementMarkerKey] = MarkerValue,
             ["type"] = marks.Text is null ? "obj" : "text",
             ["bbox"] = T2IBoundingBoxFormat.ToYxyx1000(box)
         };
@@ -53,6 +88,33 @@ public class YabbeExtension : Extension
         return item;
     }});
 
+    /// <summary>MOSS Image items with centered pixel y1,x1,y2,x2 boxes, marked for <see cref="WrapLayouts"/>.</summary>
+    public static readonly T2IBoundingBoxFormat MossLayout = T2IBoundingBoxFormat.Register(new() { ID = "moss-image-layout", Format = (box, prompt, width, height, index) =>
+    {
+        if (Native)
+        {
+            return T2IBoundingBoxFormat.MossImage.Format(box, prompt, width, height, index);
+        }
+        Marks marks = Marks.Parse(prompt);
+        JObject item = new()
+        {
+            [MossMarkerKey] = MarkerValue,
+            ["label"] = marks.Text is not null ? "text" : marks.Character ? "character" : "object",
+            ["caption"] = marks.Caption
+        };
+        if (marks.Text is not null)
+        {
+            item["text"] = marks.Text;
+        }
+        if (marks.Palette.Count > 0)
+        {
+            item["palette"] = new JArray(marks.Palette);
+        }
+        item["bbox"] = new JArray(T2IBoundingBoxFormat.ToCenteredPixel(box[1], height, false), T2IBoundingBoxFormat.ToCenteredPixel(box[0], width, false),
+            T2IBoundingBoxFormat.ToCenteredPixel(box[3], height, true), T2IBoundingBoxFormat.ToCenteredPixel(box[2], width, true));
+        return item;
+    }});
+
     public override void OnPreInit()
     {
         ExtensionName = "Yet Another Bounding Box Extension";
@@ -65,13 +127,20 @@ public class YabbeExtension : Extension
     public override void OnInit()
     {
         T2IModelClassSorter.CompatIdeogram4.BoundingBoxFormat = IdeogramCaption;
+        T2IModelClassSorter.CompatMossImage.BoundingBoxFormat = MossLayout;
+        Group = new("YABBE", Toggles: false, Open: false, OrderPriority: -2.1, Description: "Yet Another Bounding Box Extension: how the prompt's bounding boxes, its <bbox[...]> tags, are sent to the model.");
+        NativeBoxes = T2IParamTypes.Register<bool>(new("YABBE Native Boxes", "Send the prompt's <bbox[...]> boxes as plain SwarmUI boxes, in SwarmUI's own format for the model.\nText, character and color settings are taken out of the boxes in the prompt. YABBE remembers them in this browser, and puts them back when you turn this off.",
+            "false", IgnoreIf: "false", Group: Group, OrderPriority: -10
+            ));
         API.RegisterAPICall(YabbeFormats, false, Permissions.FundamentalGenerateTabAccess);
+        // Before anything else, so every prompt of this workflow is written the chosen way.
+        WorkflowGenerator.AddStep(Prepare, -100);
         // After every stage has encoded its prompts.
-        WorkflowGenerator.AddStep(WrapCaptions, 1000);
+        WorkflowGenerator.AddStep(WrapLayouts, 1000);
     }
 
     [API.APIDescription("The bounding box format of each model class that has one, by compat class ID.",
-        "\"formats\": {\"moss-image\": \"moss-image\", \"ideogram-4\": \"ideogram-4-caption\"}")]
+        "\"formats\": {\"moss-image\": \"moss-image-layout\", \"ideogram-4\": \"ideogram-4-caption\"}")]
     public static Task<JObject> YabbeFormats(Session session)
     {
         JObject formats = [];
@@ -85,26 +154,76 @@ public class YabbeExtension : Extension
         return Task.FromResult(new JObject { ["formats"] = formats });
     }
 
-    /// <summary>Gathers the Ideogram elements SwarmUI wrote into each encoded prompt into one caption, and saves the captions
-    /// in the image's metadata under <see cref="CaptionMetaKey"/>.</summary>
-    static void WrapCaptions(WorkflowGenerator g)
+    /// <summary>Sets <see cref="Native"/> for this workflow, and with it on takes the marks out of the prompts' boxes.</summary>
+    static void Prepare(WorkflowGenerator g)
+    {
+        Native = g.UserInput.Get(NativeBoxes, false);
+        if (!Native)
+        {
+            return;
+        }
+        foreach (T2IRegisteredParam<string> param in new[] { T2IParamTypes.Prompt, T2IParamTypes.NegativePrompt })
+        {
+            string prompt = g.UserInput.Get(param, "");
+            string plain = PlainBoxes(prompt);
+            if (plain != prompt)
+            {
+                // Reuse Parameters reads this, so the marks aren't lost from the image's metadata.
+                g.UserInput.ExtraMeta.TryAdd($"original_{param.Type.ID}", prompt);
+                g.UserInput.Set(param, plain);
+            }
+        }
+    }
+
+    /// <summary>The prompt with the marks taken out of its boxes, which leaves plain SwarmUI boxes.</summary>
+    public static string PlainBoxes(string prompt)
+    {
+        if (!prompt.Contains("<bbox[", StringComparison.OrdinalIgnoreCase))
+        {
+            return prompt;
+        }
+        return StringConversionHelper.QuickSimpleTagFiller(prompt, "<", ">", tag =>
+        {
+            string prefix = tag.BeforeAndAfter(':', out string description);
+            if (!prefix.StartsWith("bbox[", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"<{PlainBoxes(tag)}>";
+            }
+            return MarkedBox.IsMatch(tag) ? $"<{prefix}:{Marks.Parse(description).Plain()}>" : $"<{tag}>";
+        }, false, 0);
+    }
+
+    /// <summary>Gathers the elements SwarmUI wrote into each encoded prompt into one Ideogram caption or MOSS Image layout, and
+    /// saves Ideogram's captions in the image's metadata under <see cref="CaptionMetaKey"/>.</summary>
+    static void WrapLayouts(WorkflowGenerator g)
     {
         List<string> captions = [];
         foreach (JProperty node in g.Workflow.Properties())
         {
-            // SwarmUI routes Ideogram conditioning through this node. The marker identifies its formatted boxes.
-            if (node.Value["class_type"]?.Value<string>() != "SwarmTextEncodeAdvanced"
-                || node.Value["inputs"] is not JObject inputs
-                || inputs["prompt"] is not JValue { Type: JTokenType.String, Value: string text }
-                || !text.Contains(ElementMarker, StringComparison.Ordinal))
+            if (node.Value["inputs"] is not JObject inputs)
             {
                 continue;
             }
-            string caption = WrapIdeogram(text);
-            inputs["prompt"] = caption;
-            if (!captions.Contains(caption))
+            // Which node encodes a prompt depends on the model and prompt. The markers are only ever in formatted boxes.
+            foreach (JProperty input in inputs.Properties())
             {
-                captions.Add(caption);
+                if (input.Value is not JValue { Type: JTokenType.String, Value: string text })
+                {
+                    continue;
+                }
+                if (text.Contains(MossMarker, StringComparison.Ordinal))
+                {
+                    input.Value = WrapMoss(text);
+                }
+                else if (text.Contains(ElementMarker, StringComparison.Ordinal))
+                {
+                    string caption = WrapIdeogram(text);
+                    input.Value = caption;
+                    if (!captions.Contains(caption))
+                    {
+                        captions.Add(caption);
+                    }
+                }
             }
         }
         // one caption in most workflows; a negative prompt with boxes, or a refiner with another prompt, gives more
@@ -118,35 +237,58 @@ public class YabbeExtension : Extension
         }
     }
 
-    /// <summary>Converts marked boxes into an Ideogram caption, preserving the structure of an existing JSON object.</summary>
-    public static string WrapIdeogram(string text)
+    /// <summary>The non-empty lines of <paramref name="text"/>, each with its runs of whitespace made one space.</summary>
+    static List<string> Lines(string text) => [.. text.Split('\n').Select(line => Regex.Replace(line, @"\s+", " ").Trim()).Where(line => line.Length > 0)];
+
+    /// <summary>Takes the elements that start with <paramref name="marker"/> out of <paramref name="text"/>, without their mark.
+    /// Returns them, the text around them, and the whole text with only the marks gone.</summary>
+    static (JArray Elements, string Remainder, string Unmarked) TakeElements(string text, string marker, string markerKey)
     {
         JArray elements = [];
-        StringBuilder rest = new();
-        StringBuilder own = text.TrimStart().StartsWith('{') ? new() : null;
+        StringBuilder rest = new(), unmarked = new();
         int at = 0;
         while (true)
         {
-            int start = text.IndexOf(ElementMarker, at, StringComparison.Ordinal);
+            int start = text.IndexOf(marker, at, StringComparison.Ordinal);
             if (start == -1)
             {
                 rest.Append(text.AsSpan(at));
-                own?.Append(text.AsSpan(at));
-                break;
+                unmarked.Append(text.AsSpan(at));
+                return (elements, rest.ToString(), unmarked.ToString());
             }
             rest.Append(text.AsSpan(at, start - at));
-            own?.Append(text.AsSpan(at, start - at));
+            unmarked.Append(text.AsSpan(at, start - at));
             int end = ObjectEnd(text, start);
             using JsonTextReader reader = new(new StringReader(text[start..end])) { DateParseHandling = DateParseHandling.None };
             JObject element = JObject.Load(reader);
-            element.Remove(ElementMarkerKey);
+            element.Remove(markerKey);
             elements.Add(element);
-            own?.Append(element.ToString(Formatting.None));
+            unmarked.Append(element.ToString(Formatting.None));
             at = end;
         }
-        if (own is not null)
+    }
+
+    /// <summary>Converts marked boxes into MOSS Image's layout prompt, as MOSS-Image's <c>compile_prompt.py</c> writes it: the
+    /// rest of the prompt is the summary caption.</summary>
+    public static string WrapMoss(string text)
+    {
+        (JArray items, string rest, _) = TakeElements(text, MossMarker, MossMarkerKey);
+        JObject layout = new()
         {
-            string candidate = own.ToString();
+            ["summary"] = new JObject() { ["caption"] = string.Join("\n", Lines(rest)) },
+            ["items"] = items,
+            ["bbox_coord_space"] = "abs_centralized",
+            ["bbox_format"] = "yxyx"
+        };
+        return layout.ToString(Formatting.None);
+    }
+
+    /// <summary>Converts marked boxes into an Ideogram caption, preserving the structure of an existing JSON object.</summary>
+    public static string WrapIdeogram(string text)
+    {
+        (JArray elements, string rest, string candidate) = TakeElements(text, ElementMarker, ElementMarkerKey);
+        if (text.TrimStart().StartsWith('{'))
+        {
             try
             {
                 using var parsed = System.Text.Json.JsonDocument.Parse(candidate);
@@ -157,7 +299,7 @@ public class YabbeExtension : Extension
                 // A regular prompt can start with a brace, too.
             }
         }
-        List<string> lines = [.. rest.ToString().Split('\n').Select(line => Regex.Replace(line, @"\s+", " ").Trim()).Where(line => line.Length > 0)];
+        List<string> lines = Lines(rest);
         static bool isBackground(string line) => line.StartsWith("background:", StringComparison.OrdinalIgnoreCase);
         string background = string.Join(" ", lines.Where(isBackground).Select(line => line["background:".Length..].Trim()));
         string description = string.Join(" ", lines.Where(line => !isBackground(line)));
@@ -230,12 +372,15 @@ public class YabbeExtension : Extension
         return -1;
     }
 
-    /// <summary>The marks a box's description starts with: <c>[object]</c>, <c>[text "words"]</c> (a JSON string), and
+    /// <summary>The marks a box's description starts with: <c>[object]</c>, <c>[character]</c>, <c>[text "words"]</c> (a JSON string), and
     /// <c>[palette #rrggbb ...]</c>.</summary>
     public class Marks
     {
-        /// <summary>The words a text box writes, or null for an object.</summary>
+        /// <summary>The words a text box writes, or null for an object or character.</summary>
         public string Text;
+
+        /// <summary>Whether the box is a character, which only MOSS Image tells from an object.</summary>
+        public bool Character;
 
         /// <summary>Lowercase #rrggbb colors.</summary>
         public List<string> Palette = [];
@@ -253,7 +398,14 @@ public class YabbeExtension : Extension
                 if (rest.StartsWith("[object]", StringComparison.OrdinalIgnoreCase))
                 {
                     marks.Text = null;
+                    marks.Character = false;
                     rest = rest["[object]".Length..];
+                }
+                else if (rest.StartsWith("[character]", StringComparison.OrdinalIgnoreCase))
+                {
+                    marks.Text = null;
+                    marks.Character = true;
+                    rest = rest["[character]".Length..];
                 }
                 else if (rest.StartsWith("[text ", StringComparison.OrdinalIgnoreCase))
                 {
@@ -274,6 +426,7 @@ public class YabbeExtension : Extension
                         throw new SwarmUserErrorException($"A text box needs the words to write, in: {description}");
                     }
                     marks.Text = words;
+                    marks.Character = false;
                     rest = rest[1..];
                 }
                 else if (rest.StartsWith("[palette ", StringComparison.OrdinalIgnoreCase))
@@ -301,6 +454,18 @@ public class YabbeExtension : Extension
             }
             marks.Caption = rest.Trim();
             return marks;
+        }
+
+        /// <summary>A plain description of the box. A text box's words stay in it, as they are part of what's in the box. The same
+        /// as YabbeNative.plain on the page.</summary>
+        public string Plain()
+        {
+            if (Text is null)
+            {
+                return Caption;
+            }
+            string words = $"text \"{Regex.Replace(Regex.Replace(Text, "[<>]", ""), @"\s*\n\s*", " ")}\"";
+            return Caption.Length > 0 ? $"{words}, {Caption}" : words;
         }
     }
 }

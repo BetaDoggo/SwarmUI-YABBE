@@ -8,17 +8,21 @@ class YabbeBox {
         this.y1 = y1;
         this.x2 = x2;
         this.y2 = y2;
-        /** object or text. Only Ideogram reads text boxes. */
+        /** object, character or text. Only MOSS Image tells them all apart; Ideogram has objects and text. */
         this.label = 'object';
         /** The words a text box writes. */
         this.text = '';
         /** #rrggbb colors, at most 5. */
         this.palette = [];
         this.caption = '';
+        /** The tag it was read from, from YabbeTags.load, or null for a new box. */
+        this.source = null;
+        /** What native boxes took out of this box, from YabbeNative.strip, or null. */
+        this.extra = null;
     }
 
     clone() {
-        return Object.assign(new YabbeBox(), this, { palette: [...this.palette] });
+        return Object.assign(new YabbeBox(), this, { palette: [...this.palette], extra: this.extra ? { ...this.extra } : null });
     }
 
     contains(x, y) {
@@ -79,12 +83,17 @@ class YabbeTags {
                 continue;
             }
             let box = new YabbeBox(...nums);
-            let description = prompt.substring(start + match[0].length, end - 1);
-            this.readMarks(description, box);
-            box.source = { tag: prompt.slice(start, end), coordinates: match[1], description, original: box.clone() };
+            this.load(box, prompt.substring(start + match[0].length, end - 1), match[1], prompt.slice(start, end));
             found.push({ start: start, end: end, box: box });
         }
         return found;
+    }
+
+    /** Sets what a box says from a tag's description, and notes the tag, so that what isn't edited is written back as it was. */
+    static load(box, description, coordinates = this.position(box), tag = `<bbox[${coordinates}]:${description}>`) {
+        Object.assign(box, { label: 'object', text: '', palette: [], source: null });
+        this.readMarks(description, box);
+        box.source = { tag, coordinates, description, original: box.clone() };
     }
 
     /** The same marks as YabbeExtension.Marks reads on the server. */
@@ -95,6 +104,10 @@ class YabbeTags {
             if (low.startsWith('[object]')) {
                 box.label = 'object';
                 rest = rest.substring('[object]'.length);
+            }
+            else if (low.startsWith('[character]')) {
+                box.label = 'character';
+                rest = rest.substring('[character]'.length);
             }
             else if (low.startsWith('[text ')) {
                 let after = rest.substring(6).trimStart();
@@ -137,9 +150,21 @@ class YabbeTags {
         box.caption = rest.trim();
     }
 
-    /** A caption can't hold < or >, which would end the tag. */
+    /** A caption keeps whole prompt tags, such as <wildcard:animals>. Any other < or > is left out, as it would end the box's
+     * own tag early or never end it. */
     static cleanCaption(text) {
-        return text.replace(/[<>]/g, '').replace(/\s*\n\s*/g, ' ');
+        let open = [];
+        let keep = new Set();
+        for (let i = 0; i < text.length; i++) {
+            if (text[i] == '<' && /[a-z]/i.test(text[i + 1] ?? '')) {
+                open.push(i);
+            }
+            else if (text[i] == '>' && open.length > 0) {
+                keep.add(open.pop());
+                keep.add(i);
+            }
+        }
+        return text.replace(/[<>]/g, (c, i) => keep.has(i) ? c : '').replace(/\s*\n\s*/g, ' ');
     }
 
     /** Three decimals by default, with extra digits only if rounding would collapse an axis. */
@@ -156,31 +181,41 @@ class YabbeTags {
         return [min, max];
     }
 
-    static write(box) {
-        let source = box.source, original = source?.original;
-        let sameGeometry = original && ['x1', 'y1', 'x2', 'y2'].every(edge => box[edge] === original[edge]);
-        let sameDescription = original && box.label === original.label && box.text === original.text
-            && box.caption === original.caption && box.palette.join(' ') === original.palette.join(' ');
-        if (sameGeometry && sameDescription) {
-            return source.tag;
+    /** A box's coordinates as its tag has them: as they were in the prompt, or if it moved, rounded. */
+    static position(box) {
+        let source = box.source;
+        if (source && ['x1', 'y1', 'x2', 'y2'].every(edge => box[edge] == source.original[edge])) {
+            return source.coordinates;
         }
-        let position = source?.coordinates;
-        if (!sameGeometry) {
-            let [x1, x2] = this.roundAxis(box.x1, box.x2);
-            let [y1, y2] = this.roundAxis(box.y1, box.y2);
-            position = [x1, y1, x2, y2].join(',');
-        }
-        if (sameDescription) {
-            return `<bbox[${position}]:${source.description}>`;
+        let [x1, x2] = this.roundAxis(box.x1, box.x2);
+        let [y1, y2] = this.roundAxis(box.y1, box.y2);
+        return [x1, y1, x2, y2].join(',');
+    }
+
+    /** What a box's tag says after its coordinates: as it was in the prompt, or if edited its marks, then its caption. */
+    static body(box) {
+        let original = box.source?.original;
+        if (original && box.label == original.label && box.text == original.text && box.caption == original.caption
+            && box.palette.join(' ') == original.palette.join(' ')) {
+            return box.source.description;
         }
         let marks = '';
-        if (box.label == 'text') {
+        if (box.label == 'character') {
+            marks += '[character] ';
+        }
+        else if (box.label == 'text') {
             marks += `[text ${JSON.stringify(box.text).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')}] `;
         }
         if (box.palette.length > 0) {
             marks += `[palette ${box.palette.join(' ')}] `;
         }
-        return `<bbox[${position}]:${marks}${this.cleanCaption(box.caption).trim()}>`;
+        return marks + this.cleanCaption(box.caption).trim();
+    }
+
+    /** A box's tag. Its coordinates and description each stay exactly as they were in the prompt unless they changed. */
+    static write(box) {
+        let source = box.source, position = this.position(box), body = this.body(box);
+        return position == source?.coordinates && body == source.description ? source.tag : `<bbox[${position}]:${body}>`;
     }
 
     /** Reuses the spans of surviving boxes, in the requested order. Text between tags stays intact. */
@@ -215,6 +250,136 @@ class YabbeTags {
     }
 }
 
+/** Reads and writes the prompt's `background:` line, which YabbeExtension.WrapIdeogram sends as Ideogram's background. */
+class YabbeBackground {
+    /** The background lines' text, as [{line, start, end}]: where the line starts, and where its text starts and ends. A box on
+     * the line ends the text. `slots` is from YabbeTags.find. */
+    static find(prompt, slots) {
+        let found = [];
+        for (let match of prompt.matchAll(/^[ \t]*background:/gim)) {
+            let start = match.index + match[0].length;
+            if (slots.some(s => match.index > s.start && match.index < s.end)) {
+                continue;
+            }
+            let newline = prompt.indexOf('\n', start);
+            let end = newline == -1 ? prompt.length : newline;
+            let box = slots.find(s => s.start >= start && s.start < end);
+            found.push({ line: match.index, start: start, end: box ? box.start : end });
+        }
+        return found;
+    }
+
+    static read(prompt, slots) {
+        return this.find(prompt, slots).map(f => prompt.substring(f.start, f.end).trim()).filter(t => t).join(' ');
+    }
+
+    /** The prompt with its background set to `text`, on one line, or taken out if it's empty. */
+    static write(prompt, slots, text) {
+        text = YabbeTags.cleanCaption(text).trim();
+        let found = this.find(prompt, slots);
+        if (found.length == 0) {
+            if (!text) {
+                return prompt;
+            }
+            // before the boxes, and before any part of the prompt that is only for a region, segment or stage
+            let part = prompt.search(/<(region|object|segment|clear|extend|refiner|base|video|videoswap|pixeldecoder)[:>\[]/i);
+            let at = Math.min(slots.length > 0 ? slots[0].start : prompt.length, part == -1 ? prompt.length : part);
+            let before = prompt.substring(0, at).trimEnd(), after = prompt.substring(at);
+            return `${before}${before ? '\n' : ''}background: ${text}${after ? '\n' : ''}${after}`;
+        }
+        for (let i = found.length - 1; i >= 0; i--) {
+            let { line, start, end } = found[i];
+            if (i == 0 && text) {
+                prompt = `${prompt.substring(0, start)} ${text}${end < prompt.length && prompt[end] != '\n' ? ' ' : ''}${prompt.substring(end)}`;
+            }
+            else if (prompt[end] == '\n') {
+                prompt = prompt.substring(0, line) + prompt.substring(end + 1);
+            }
+            else {
+                let before = prompt.substring(0, line);
+                prompt = end == prompt.length ? before.replace(/\n$/, '') : before + prompt.substring(end);
+            }
+        }
+        return prompt;
+    }
+}
+
+/** Turns boxes into plain SwarmUI boxes and back. What is taken out of a box is its `extra`: {full, first, caption, at}, the tag's
+ * text before, the plain caption it became, and the box's caption and coordinates now, to know it again by. */
+class YabbeNative {
+    /** A box as a plain description. A text box's words stay in it, as they are part of what's in the box. The same as
+     * YabbeExtension.Marks.Plain on the server. */
+    static plain(box) {
+        let caption = YabbeTags.cleanCaption(box.caption).trim();
+        if (box.label != 'text' || !box.text) {
+            return caption;
+        }
+        let words = `text "${box.text.replace(/[<>]/g, '').replace(/\s*\n\s*/g, ' ')}"`;
+        return caption ? `${words}, ${caption}` : words;
+    }
+
+    /** Takes a box's kind, words and colors out, into its `extra`. */
+    static strip(box) {
+        let full = YabbeTags.body(box), plain = this.plain(box);
+        if (full.trim() != plain) {
+            YabbeTags.load(box, plain);
+            box.extra = { full: full, first: plain };
+        }
+    }
+
+    /** Puts back what strip took out, keeping any change made to the plain caption since. */
+    static revert(box) {
+        if (!box.extra) {
+            return;
+        }
+        let { full, first } = box.extra, caption = box.caption;
+        box.extra = null;
+        YabbeTags.load(box, full);
+        if (caption == first) {
+            return;
+        }
+        let words = box.label == 'text' ? /^text "(.*?)"(?:, (.*))?$/.exec(caption) : null;
+        if (words) {
+            if (!first.startsWith(`text "${words[1]}"`)) {
+                box.text = words[1];
+            }
+            caption = words[2] ?? '';
+        }
+        box.caption = caption;
+    }
+
+    /** A box's coordinates, always written the same way, to know its extra by. */
+    static coords(box) {
+        return [box.x1, box.y1, box.x2, box.y2].map(v => v.toFixed(3)).join(',');
+    }
+
+    /** Gives boxes just read from the prompt the extras they had. `old` is the boxes read before, and `own` is true if the
+     * canvas wrote the prompt from them. `extras` is every extra known. */
+    static attach(boxes, old, own, extras) {
+        let key = b => `${this.coords(b)}:${b.caption}`;
+        let changed = boxes.length == old.length ? boxes.filter((b, i) => key(b) != key(old[i])) : null;
+        // typing in the prompt changes one box at a time, and only its words or its place
+        let same = own || (changed && (changed.length == 0 || (changed.length == 1 && old.some((o, i) => boxes[i] == changed[0]
+            && (o.caption == changed[0].caption || this.coords(o) == this.coords(changed[0]))))));
+        let left = [...extras];
+        for (let i = 0; i < boxes.length; i++) {
+            let box = boxes[i];
+            if (box.label != 'object' || box.palette.length > 0) {
+                continue;
+            }
+            let extra = same ? old[i].extra : null;
+            if (!extra) {
+                let at = left.findIndex(e => e.caption == box.caption && e.at == this.coords(box));
+                extra = at == -1 ? null : left[at];
+            }
+            if (extra) {
+                left = left.filter(e => e != extra);
+                box.extra = extra;
+            }
+        }
+    }
+}
+
 /** Small stroke icons, drawn in the text color. */
 const YabbeIcons = (() => {
     let svg = (body, size = 14) => `<svg viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
@@ -226,6 +391,7 @@ const YabbeIcons = (() => {
         copy: svg('<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3V2.5h-8v8H3"/>'),
         trash: svg('<path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9"/>'),
         object: svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2"/>', 11),
+        character: svg('<circle cx="8" cy="5" r="2.6"/><path d="M3 14c.6-3 2.6-4.5 5-4.5s4.4 1.5 5 4.5"/>', 11),
         text: svg('<path d="M3 4V2.5h10V4M8 2.5v11M6 13.5h4"/>', 11)
     };
 })();
@@ -251,6 +417,20 @@ class YabbeCanvas {
         this.area = getRequiredElementById('current_image');
         /** Compat class ID to bounding box format ID, from the server. */
         this.formats = {};
+        /** Whether the YABBE Native Boxes parameter is on, as last seen. */
+        this.native = this.nativeInput()?.checked ?? false;
+        /** Every extra native boxes took out, the latest first, also of boxes since removed, so that undo finds them. Kept in
+         * the browser, as the prompt no longer has them. */
+        this.extras = [];
+        try {
+            this.extras = JSON.parse(localStorage.getItem('yabbe_native_extras') || '[]');
+        }
+        catch (e) {
+            console.log(`YABBE couldn't read its saved box settings: ${e}`);
+        }
+        this.editingBackground = false;
+        /** True while the prompt being read is the one just written from `boxes`. */
+        this.writing = false;
         this.active = false;
         this.boxes = [];
         this.slots = [];
@@ -274,6 +454,13 @@ class YabbeCanvas {
         this.promptBox.addEventListener('input', () => this.readPrompt());
         this.promptBox.addEventListener('change', () => this.readPrompt());
         document.addEventListener('keydown', e => this.onKey(e), true);
+        // The parameter list is rebuilt now and then, so listen on the document, and in the capture phase, as SwarmUI's own
+        // change events don't bubble.
+        document.addEventListener('change', e => {
+            if (e.target.id == 'input_yabbenativeboxes') {
+                this.setNative(e.target.checked);
+            }
+        }, true);
         genericRequest('YabbeFormats', {}, data => {
             this.formats = data.formats;
             this.render();
@@ -311,9 +498,8 @@ class YabbeCanvas {
             }
         });
         this.stage.addEventListener('pointerleave', () => {
-            if (!this.drag && this.hovered >= 0) {
-                this.boxLayer.children[this.hovered]?.classList.remove('yabbe-hovered');
-                this.hovered = -1;
+            if (!this.drag) {
+                this.highlight(-1);
             }
         });
 
@@ -327,12 +513,35 @@ class YabbeCanvas {
             this.boxes = [];
             this.selected = -1;
         }));
+        this.nativeButton = this.button('yabbe-tool', 'Native', 'Send plain SwarmUI boxes: takes the text, character and color settings out of the prompt, and puts them back when turned off', () => {
+            let input = this.nativeInput();
+            if (input) {
+                input.checked = !input.checked;
+                triggerChangeFor(input);
+            }
+        });
         this.status = createDiv(null, 'yabbe-status');
-        this.toolbar.append(this.status, this.undoButton, this.redoButton, this.clearButton, this.toggleButton);
+        this.toolbar.append(this.status, this.nativeButton, this.undoButton, this.redoButton, this.clearButton, this.toggleButton);
         this.hint = createDiv(null, 'yabbe-hint');
+        this.list = createDiv(null, 'yabbe-list');
+        this.list.setAttribute('role', 'group');
+        this.list.setAttribute('aria-label', 'Boxes');
+        this.corner = createDiv(null, 'yabbe-toolbar yabbe-corner');
+        this.backgroundButton = this.button('yabbe-tool', 'Background', '', () => this.editBackground(!this.editingBackground));
+        this.corner.append(this.backgroundButton);
+        this.backgroundEditor = createDiv(null, 'yabbe-editor yabbe-background');
+        this.backgroundEditor.innerHTML = '<textarea class="yabbe-caption" rows="3" placeholder="What\'s behind everything: the setting, walls, sky, ground"></textarea>';
+        this.backgroundInput = this.backgroundEditor.querySelector('textarea');
+        this.backgroundInput.addEventListener('input', () => this.setBackground(this.backgroundInput.value));
+        this.backgroundInput.addEventListener('keydown', e => {
+            if (e.key == 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                this.editBackground(false);
+            }
+        });
 
         this.editor = this.buildEditor();
-        this.root.append(this.stage, this.toolbar, this.hint);
+        this.root.append(this.stage, this.toolbar, this.hint, this.list, this.corner, this.backgroundEditor);
         // outside the root, which clips to the image area, so it's never cut off
         document.body.append(this.root, this.editor);
     }
@@ -356,7 +565,8 @@ class YabbeCanvas {
             <div class="yabbe-editor-head">
                 <span class="yabbe-editor-num"></span>
                 <div class="yabbe-kinds" role="group" aria-label="Box type">
-                    <button type="button" data-kind="object" title="Anything that isn't text">${YabbeIcons.object}Object</button>
+                    <button type="button" data-kind="object" title="Anything that isn't a character or text">${YabbeIcons.object}Object</button>
+                    <button type="button" data-kind="character" title="A person, creature or mascot">${YabbeIcons.character}Character</button>
                     <button type="button" data-kind="text" title="Words written in the image">${YabbeIcons.text}Text</button>
                 </div>
             </div>
@@ -372,6 +582,7 @@ class YabbeCanvas {
         this.wordsInput = editor.querySelector('.yabbe-words');
         this.captionInput = editor.querySelector('.yabbe-caption');
         this.warn = editor.querySelector('.yabbe-warn');
+        this.paletteLabel = editor.querySelector('.yabbe-palette-label');
         this.paletteRow = editor.querySelector('.yabbe-palette');
         this.numLabel = editor.querySelector('.yabbe-editor-num');
         editor.querySelector('.yabbe-editor-head').append(this.button('yabbe-close', '&times;', 'Close (Esc)', () => this.select(-1)));
@@ -414,8 +625,60 @@ class YabbeCanvas {
         return this.formats[currentModelHelper.curCompatClass] ?? null;
     }
 
+    isMoss() {
+        return !this.native && this.format() == 'moss-image-layout';
+    }
+
     isIdeogram() {
-        return this.format() == 'ideogram-4-caption';
+        return !this.native && this.format() == 'ideogram-4-caption';
+    }
+
+    /** The YABBE Native Boxes parameter's checkbox. */
+    nativeInput() {
+        return document.getElementById('input_yabbenativeboxes');
+    }
+
+    /** Rewrites the prompt's boxes as plain SwarmUI boxes, or puts back what that took out. */
+    setNative(native) {
+        if (native == this.native) {
+            return;
+        }
+        if (this.drag) {
+            this.onPointerUp({ type: 'pointercancel', pointerId: this.drag.pointerId });
+        }
+        this.readPrompt();
+        this.native = native;
+        if (native) {
+            for (let box of this.boxes) {
+                YabbeNative.strip(box);
+            }
+            YabbeNative.attach(this.boxes, this.boxes, true, this.extras);
+            this.keepExtras();
+        }
+        else {
+            for (let box of this.boxes) {
+                YabbeNative.revert(box);
+            }
+        }
+        this.writePrompt();
+        // older prompts are in the other form
+        this.undoStack = [];
+        this.redoStack = [];
+        this.lastChange = null;
+        this.render(true);
+    }
+
+    /** Notes where each extra's box is now, and saves them all. */
+    keepExtras() {
+        let current = [];
+        for (let box of this.boxes) {
+            if (box.extra) {
+                Object.assign(box.extra, { caption: box.caption, at: YabbeNative.coords(box) });
+                current.push(box.extra);
+            }
+        }
+        this.extras = [...current, ...this.extras.filter(e => !current.includes(e))].slice(0, 200);
+        localStorage.setItem('yabbe_native_extras', JSON.stringify(this.extras));
     }
 
     colorOf(box, i) {
@@ -437,22 +700,29 @@ class YabbeCanvas {
             this.ownPrompt = null;
         }
         this.slots = YabbeTags.find(this.lastPrompt);
+        let old = this.boxes;
         this.boxes = this.slots.map(s => s.box);
+        if (this.native) {
+            YabbeNative.attach(this.boxes, old, this.writing && old.length == this.boxes.length, this.extras);
+            this.keepExtras();
+        }
         if (this.selected >= this.boxes.length) {
             this.selected = -1;
         }
         this.render();
     }
 
-    writePrompt() {
-        let prompt = YabbeTags.apply(this.promptBox.value, this.slots, this.boxes);
+    /** Writes the boxes to the prompt, or a given prompt that has the same boxes. */
+    writePrompt(prompt = YabbeTags.apply(this.promptBox.value, this.slots, this.boxes)) {
         if (prompt == this.promptBox.value) {
             return;
         }
         this.promptBox.value = prompt;
         this.lastPrompt = null;
         this.ownPrompt = prompt;
+        this.writing = true;
         triggerChangeFor(this.promptBox);
+        this.writing = false;
     }
 
     /** Runs a change to the boxes and writes it to the prompt, as an undo step. */
@@ -518,8 +788,40 @@ class YabbeCanvas {
 
     // ---- actions ----
 
+    /** Opens or closes the background's editor. */
+    editBackground(open) {
+        if (open == this.editingBackground) {
+            return;
+        }
+        if (open) {
+            this.select(-1);
+        }
+        this.editingBackground = open;
+        this.lastChange = null;
+        this.render();
+        if (open) {
+            this.backgroundInput.focus();
+        }
+        else {
+            this.stage.focus({ preventScroll: true });
+        }
+    }
+
+    /** Sets the background in the prompt. Typing in one go is one undo step. */
+    setBackground(text) {
+        let before = this.promptBox.value;
+        if (this.drag || before != this.lastPrompt) {
+            this.readPrompt();
+            return;
+        }
+        this.writePrompt(YabbeBackground.write(before, this.slots, text));
+        this.commit(before, 'background');
+        this.render();
+    }
+
     setActive(active) {
         this.active = active;
+        this.editBackground(false);
         this.stage.tabIndex = active ? 0 : -1;
         if (!active) {
             if (this.stage.contains(document.activeElement) || this.editor.contains(document.activeElement)) {
@@ -542,6 +844,9 @@ class YabbeCanvas {
             this.stage.focus({ preventScroll: true });
         }
         this.selected = i;
+        if (i >= 0) {
+            this.editBackground(false);
+        }
         this.render(true);
     }
 
@@ -592,10 +897,13 @@ class YabbeCanvas {
         }
         let typing = e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]');
         let ctrl = e.ctrlKey || e.metaKey;
-        if (e.key == 'Escape' && (!typing || this.editor.contains(e.target))) {
+        if (e.key == 'Escape' && (!typing || this.editor.contains(e.target) || this.backgroundEditor.contains(e.target))) {
             e.preventDefault();
             e.stopPropagation();
-            if (this.selected >= 0) {
+            if (this.editingBackground) {
+                this.editBackground(false);
+            }
+            else if (this.selected >= 0) {
                 this.select(-1);
             }
             else {
@@ -659,23 +967,25 @@ class YabbeCanvas {
     }
 
     /** The selected box moves under the pointer. Anywhere else a drag draws a new box, even over another box, and a click
-     * selects the box there. */
+     * selects the box there. With Ctrl held the boxes there are ignored: a drag always draws. */
     onPointerDown(e) {
         if (!this.active || this.drag || e.button != 0) {
             return;
         }
         e.preventDefault();
         this.readPrompt();
+        this.editBackground(false);
         this.stage.focus({ preventScroll: true });
         this.stage.setPointerCapture(e.pointerId);
         let [x, y] = this.point(e);
+        let over = e.ctrlKey || e.metaKey;
         let handle = e.target.dataset?.handle;
         let sel = this.boxes[this.selected];
-        if (sel && (handle || sel.contains(x, y))) {
+        if (!over && sel && (handle || sel.contains(x, y))) {
             this.drag = { type: handle ? 'resize' : 'move', handle: handle, x: x, y: y, start: sel.clone(), moved: false };
         }
         else {
-            this.drag = { type: 'draw', x: x, y: y, moved: false, under: this.boxAt(x, y) };
+            this.drag = { type: 'draw', x: x, y: y, moved: false, under: over ? -1 : this.boxAt(x, y) };
         }
         this.drag.before = this.lastPrompt;
         this.drag.pointerId = e.pointerId;
@@ -685,12 +995,23 @@ class YabbeCanvas {
     /** Shows what a press would do: the box it would pick, and the cursor for moving, resizing or drawing. */
     hover(e) {
         let [x, y] = this.point(e);
-        let onSelected = !!this.boxes[this.selected]?.contains(x, y);
-        let under = onSelected ? -1 : this.boxAt(x, y);
-        this.stage.style.cursor = e.target.dataset?.handle ? '' : onSelected ? 'move' : under >= 0 ? 'pointer' : 'crosshair';
-        if (under != this.hovered) {
-            this.hovered = under;
-            [...this.boxLayer.children].forEach((elem, i) => elem.classList.toggle('yabbe-hovered', i == under));
+        let over = e.ctrlKey || e.metaKey;
+        // lets the crosshair show over the handles too
+        this.root.classList.toggle('yabbe-over', over);
+        let onSelected = !over && !!this.boxes[this.selected]?.contains(x, y);
+        let under = over || onSelected ? -1 : this.boxAt(x, y);
+        this.stage.style.cursor = !over && e.target.dataset?.handle ? '' : onSelected ? 'move' : under >= 0 ? 'pointer' : 'crosshair';
+        this.highlight(under);
+    }
+
+    /** Outlines a box, here and in the list, or none for -1. */
+    highlight(i) {
+        if (i == this.hovered) {
+            return;
+        }
+        this.hovered = i;
+        for (let layer of [this.boxLayer, this.list]) {
+            [...layer.children].forEach((elem, j) => elem.classList.toggle('yabbe-hovered', j == i));
         }
     }
 
@@ -871,7 +1192,7 @@ class YabbeCanvas {
     }
 
     /** Keeps the overlay over the image area. Drawing, the frame fills the area with the image behind it; peeking, it lies
-     * over SwarmUI's own image. */
+     * over SwarmUI's own image, and is hidden if that image doesn't have the shape being made. */
     place() {
         let area = this.area.getBoundingClientRect();
         let shown = this.area.offsetParent !== null && area.width > 40 && area.height > 40 && !document.querySelector('.modal.show');
@@ -882,6 +1203,8 @@ class YabbeCanvas {
         }
         let [tw, th] = this.targetSize();
         let img = this.matchingImage();
+        // without an image of the shape being made, there's nothing to show the boxes on
+        this.root.classList.toggle('yabbe-fits', !!img);
         let inner = { left: area.left + this.area.clientLeft, top: area.top + this.area.clientTop, width: this.area.clientWidth, height: this.area.clientHeight };
         let frame = null, backdrop = '';
         if (!this.active && img) {
@@ -892,9 +1215,12 @@ class YabbeCanvas {
         else {
             // room for the toolbar above and the hint below
             let pad = 10, bar = this.active ? this.toolbar.offsetHeight + 8 : 0, foot = this.active ? this.hint.offsetHeight + 6 : 0;
-            let w = inner.width - pad * 2, h = inner.height - bar - foot - pad * 2;
+            let side = this.active ? this.list.offsetWidth + pad : 0;
+            let w = inner.width - pad * 2 - side, h = inner.height - bar - foot - pad * 2;
             let scale = Math.max(0.01, Math.min(w / tw, h / th));
-            frame = { left: inner.left + pad + (w - tw * scale) / 2, top: inner.top + bar + pad + (h - th * scale) / 2, width: tw * scale, height: th * scale };
+            // in the middle of the area, or as near it as the list leaves room for
+            let left = Math.min((inner.width - tw * scale) / 2, pad + w - tw * scale);
+            frame = { left: inner.left + left, top: inner.top + bar + pad + (h - th * scale) / 2, width: tw * scale, height: th * scale };
             backdrop = img ? img.src : '';
         }
         let key = [inner.left, inner.top, inner.width, inner.height, frame.left, frame.top, frame.width, frame.height, backdrop, tw, th, this.active, currentModelHelper.curArch].join();
@@ -931,11 +1257,12 @@ class YabbeCanvas {
         this.status.innerHTML = '';
         this.status.append(Object.assign(document.createElement('b'), { textContent: 'YABBE' }),
             ` ${count} box${count == 1 ? '' : 'es'} · ${this.targetSize().join(' × ')} · `,
-            Object.assign(document.createElement('span'), { textContent: !format ? `${model} doesn't read boxes` : model, className: format ? '' : 'yabbe-warn-text' }));
+            Object.assign(document.createElement('span'), { textContent: !format ? `${model} doesn't read boxes` : this.native ? `${model} · native boxes` : model, className: format ? '' : 'yabbe-warn-text' }));
         this.status.title = !format ? noFormat : `${model} reads the boxes.`;
+        this.nativeButton.classList.toggle('yabbe-tool-on', this.native);
         this.hint.textContent = count == 0 ? 'Drag on the image to draw a box. Put the background first, then what stands in front of it.'
-            : this.selected >= 0 ? 'Drag the box to move it · Arrows nudge · Del removes · Ctrl+D duplicates · Esc deselects'
-            : 'Drag to draw · Click or use Page Up / Page Down to select · Shift: square · Alt: no snapping';
+            : this.selected >= 0 ? 'Drag the box to move it · Ctrl+drag: draw on top of it · Arrows nudge · Del removes · Ctrl+D duplicates · Esc deselects'
+            : 'Drag to draw · Click or use Page Up / Page Down to select · Ctrl: ignore other boxes · Shift: square · Alt: no snapping';
         this.root.classList.toggle('yabbe-has', count > 0);
         this.boxLayer.classList.toggle('yabbe-has-selection', this.selected >= 0 && this.active);
         while (this.boxLayer.children.length > count) {
@@ -947,6 +1274,7 @@ class YabbeCanvas {
                 + YabbeCanvas.Handles.map(h => `<div class="yabbe-handle yabbe-handle-${h}" data-handle="${h}"></div>`).join('');
             this.boxLayer.append(elem);
         }
+        this.renderList();
         this.boxes.forEach((box, i) => {
             let elem = this.boxLayer.children[i];
             let color = this.colorOf(box, i);
@@ -957,15 +1285,87 @@ class YabbeCanvas {
             elem.style.setProperty('--yabbe-color', color);
             elem.style.setProperty('--yabbe-ink', yabbeInk(color));
             elem.querySelector('.yabbe-num').textContent = i + 1;
-            let kind = elem.querySelector('.yabbe-kind');
-            if (kind.dataset.label != box.label) {
-                kind.dataset.label = box.label;
-                kind.innerHTML = box.label == 'object' ? '' : YabbeIcons[box.label];
-            }
-            let label = box.label == 'text' && box.text ? `\u201c${box.text.replaceAll('\n', ' ')}\u201d ${box.caption}` : box.caption;
-            elem.querySelector('.yabbe-label').textContent = label.trim() || (box.palette.length ? 'Colors only' : 'Draft');
+            this.renderHeading(elem, box);
         });
+        this.renderBackground();
         this.renderEditor(rebuildEditor);
+    }
+
+    /** Whether the prompt is a JSON object, with boxes where its elements go, which YabbeExtension.WrapIdeogram leaves in shape. */
+    isJson() {
+        let prompt = this.promptBox.value;
+        if (!prompt.trimStart().startsWith('{')) {
+            return false;
+        }
+        let out = '', at = 0;
+        for (let slot of this.slots) {
+            out += prompt.substring(at, slot.start) + '{}';
+            at = slot.end;
+        }
+        try {
+            JSON.parse(out + prompt.substring(at));
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    /** A box's kind and shortened description, on the box itself and in the list. */
+    renderHeading(elem, box) {
+        let kind = elem.querySelector('.yabbe-kind');
+        if (kind.dataset.label != box.label) {
+            kind.dataset.label = box.label;
+            kind.innerHTML = box.label == 'object' ? '' : YabbeIcons[box.label];
+        }
+        let label = box.label == 'text' && box.text ? `\u201c${box.text.replaceAll('\n', ' ')}\u201d ${box.caption}` : box.caption;
+        elem.querySelector('.yabbe-label').textContent = label.trim() || (box.palette.length ? 'Colors only' : 'Draft');
+    }
+
+    /** The list of every box, in prompt order, which reaches the ones under other boxes. */
+    renderList() {
+        while (this.list.children.length > this.boxes.length) {
+            this.list.lastChild.remove();
+        }
+        while (this.list.children.length < this.boxes.length) {
+            let i = this.list.children.length;
+            let item = this.button('yabbe-list-item', '<span class="yabbe-num"></span><span class="yabbe-kind"></span><span class="yabbe-label"></span>', '', () => {
+                this.select(i);
+                // so that the keys work on the box
+                this.stage.focus({ preventScroll: true });
+            });
+            item.addEventListener('mouseenter', () => this.highlight(i));
+            item.addEventListener('mouseleave', () => this.highlight(-1));
+            this.list.append(item);
+        }
+        this.boxes.forEach((box, i) => {
+            let item = this.list.children[i], color = this.colorOf(box, i), selected = i == this.selected;
+            let picked = selected && !item.classList.contains('yabbe-selected');
+            item.classList.toggle('yabbe-selected', selected);
+            item.classList.toggle('yabbe-empty', !box.caption.trim() && !(box.label == 'text' && box.text));
+            item.setAttribute('aria-pressed', selected);
+            item.style.setProperty('--yabbe-color', color);
+            item.style.setProperty('--yabbe-ink', yabbeInk(color));
+            item.querySelector('.yabbe-num').textContent = i + 1;
+            this.renderHeading(item, box);
+            item.title = item.querySelector('.yabbe-label').textContent;
+            if (picked) {
+                item.scrollIntoView({ block: 'nearest' });
+            }
+        });
+    }
+
+    renderBackground() {
+        let background = YabbeBackground.read(this.promptBox.value, this.slots);
+        // a line of text would break a prompt that is already JSON
+        let json = this.isJson();
+        this.backgroundButton.disabled = json;
+        this.backgroundButton.classList.toggle('yabbe-tool-set', !!background);
+        this.backgroundButton.title = json ? 'This prompt is JSON: set the background in it' : background ? `Background: ${background}` : 'Describe the background';
+        this.backgroundEditor.classList.toggle('yabbe-editor-shown', this.active && this.editingBackground && !json);
+        if (document.activeElement != this.backgroundInput) {
+            this.backgroundInput.value = background;
+        }
     }
 
     renderEditor(rebuild) {
@@ -975,17 +1375,20 @@ class YabbeCanvas {
         if (!show) {
             return;
         }
-        let ideogram = this.isIdeogram();
+        let moss = this.isMoss(), ideogram = this.isIdeogram(), rich = moss || ideogram;
         this.numLabel.textContent = this.selected + 1;
         this.numLabel.style.background = this.colorOf(box, this.selected);
         this.numLabel.style.color = yabbeInk(this.colorOf(box, this.selected));
+        this.kinds.style.display = rich ? '' : 'none';
         for (let kind of this.kinds.querySelectorAll('button')) {
             let selected = kind.dataset.kind === box.label;
             kind.classList.toggle('yabbe-kind-on', selected);
             kind.setAttribute('aria-pressed', selected);
+            // Ideogram has no characters: the button stays only for a box that is one, to turn it into another kind
+            kind.style.display = ideogram && kind.dataset.kind == 'character' && box.label != 'character' ? 'none' : '';
         }
         this.wordsInput.style.display = box.label == 'text' ? '' : 'none';
-        this.captionInput.placeholder = box.label == 'text' ? 'How the words look: lettering, color, surface' : "What's in this box";
+        this.captionInput.placeholder = box.label == 'text' ? 'How the words look: lettering, color, surface' : box.label == 'character' ? 'Who this is and how they look' : "What's in this box";
         if (rebuild || document.activeElement != this.wordsInput) {
             this.wordsInput.value = box.text;
         }
@@ -996,8 +1399,9 @@ class YabbeCanvas {
         this.autoGrow(this.wordsInput);
         this.autoGrow(this.captionInput);
         let warnings = [];
-        if (/[<>]/.test(box.caption)) {
-            warnings.push('< and > are left out of the prompt.');
+        let typed = this.captionInput.value;
+        if (YabbeTags.cleanCaption(typed).replace(/[^<>]/g, '') != typed.replace(/[^<>]/g, '')) {
+            warnings.push('A < or > that isn\'t part of a whole tag is left out of the prompt.');
         }
         if (box.label == 'text' && !box.text) {
             warnings.push('A text box needs the words to write.');
@@ -1006,11 +1410,16 @@ class YabbeCanvas {
             && !box.source?.description.trim()) {
             warnings.push('Add a description to use this draft box in generation.');
         }
-        if (!ideogram && (box.label != 'object' || box.palette.length > 0)) {
-            warnings.push("Only Ideogram reads text boxes and colors. This model gets the marks as words in the box's description.");
+        if (!rich && (box.label != 'object' || box.palette.length > 0)) {
+            warnings.push(this.native ? 'Native boxes are on: this box is sent without its kind and colors.'
+                : "This model can't read this box's text, character or color settings, so it gets them as words. Turn on Native to leave them out.");
+        }
+        if (ideogram && box.label == 'character') {
+            warnings.push('Ideogram has no character boxes: make this an object.');
         }
         this.warn.textContent = warnings.join(' ');
         this.warn.style.display = warnings.length ? '' : 'none';
+        this.paletteLabel.style.display = this.paletteRow.style.display = rich ? '' : 'none';
         this.renderPalette(box);
         this.backButton.disabled = this.selected == 0;
         this.frontButton.disabled = this.selected == this.boxes.length - 1;
@@ -1046,20 +1455,23 @@ class YabbeCanvas {
     }
 
     /** Puts the editor where it covers neither the box nor the rest of the page: beside the box, then under or over it,
-     * inside the image area if it fits there, else anywhere in the window. */
+     * inside the image area and off the list if it fits there, else anywhere in the window. */
     positionEditor(box) {
         let w = this.editor.offsetWidth, h = this.editor.offsetHeight, gap = 10;
-        let f = this.frame, area = this.root.getBoundingClientRect();
+        let f = this.frame, root = this.root.getBoundingClientRect(), list = this.list.getBoundingClientRect();
+        let area = { left: root.left, top: root.top, right: list.left, bottom: root.bottom };
         let b = { left: f.left + box.x1 * f.width, top: f.top + box.y1 * f.height, right: f.left + box.x2 * f.width, bottom: f.top + box.y2 * f.height };
         let candidates = [
             [b.right + gap, b.top], [b.left - w - gap, b.top],
             [b.left, b.bottom + gap], [b.left, b.top - h - gap]
         ];
         let fits = (r, [x, y]) => x >= r.left + 4 && y >= r.top + 4 && x + w <= r.right - 4 && y + h <= r.bottom - 4;
+        let offList = ([x, y]) => x >= list.right || x + w <= list.left || y >= list.bottom || y + h <= list.top;
         let view = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
         let clampY = ([x, y], r) => [x, Math.max(r.top + 4, Math.min(r.bottom - h - 4, y))];
         // beside the box may slide up or down to fit; under and over it may slide sideways
         let place = candidates.map((c, i) => i < 2 ? clampY(c, area) : [Math.max(area.left + 4, Math.min(area.right - w - 4, c[0])), c[1]]).find(c => fits(area, c))
+            ?? candidates.map(c => clampY(c, view)).find(c => fits(view, c) && offList(c))
             ?? candidates.map(c => clampY(c, view)).find(c => fits(view, c))
             ?? [Math.max(4, Math.min(view.right - w - 4, b.left)), Math.max(4, Math.min(view.bottom - h - 4, b.bottom + gap))];
         this.editor.style.left = `${place[0]}px`;

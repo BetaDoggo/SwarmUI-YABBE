@@ -36,6 +36,9 @@
     outline: 2px solid var(--text, #e4e4e4);
     outline-offset: 3px;
 }
+.yabbe-over .yabbe-handle {
+    pointer-events: none;
+}
 .yabbe-canvas {
     position: absolute;
     inset: 0;
@@ -66,7 +69,7 @@
 
 /* outside drawing, hovering the button shows the boxes faintly over SwarmUI's own image, which is often small: numbers
    and kinds only */
-.yabbe-peek.yabbe-has:not(.yabbe-active) .yabbe-stage {
+.yabbe-peek.yabbe-has.yabbe-fits:not(.yabbe-active) .yabbe-stage {
     visibility: visible;
     opacity: 0.85;
 }
@@ -218,6 +221,17 @@
     left: 0.5rem;
     right: 0.5rem;
 }
+.yabbe-toolbar.yabbe-corner {
+    top: auto;
+    bottom: 0.25rem;
+    right: 0.5rem;
+}
+.yabbe-active .yabbe-toolbar.yabbe-corner {
+    left: auto;
+}
+.yabbe-toolbar button.yabbe-tool-set {
+    border-color: var(--emphasis, #7855e1);
+}
 .yabbe-dragging .yabbe-toolbar, .yabbe-dragging .yabbe-hint {
     opacity: 0.25;
     pointer-events: none;
@@ -285,6 +299,10 @@
     border-color: var(--yabbe-warn);
     color: var(--yabbe-warn);
 }
+.yabbe-toolbar button.yabbe-tool-on {
+    background: var(--emphasis, #7855e1);
+    color: var(--emphasis-text, #fff);
+}
 .yabbe-toggle.yabbe-toggle-on {
     background: var(--emphasis, #7855e1);
     border-color: var(--emphasis, #7855e1);
@@ -306,7 +324,8 @@
     left: 50%;
     bottom: 0.4rem;
     transform: translateX(-50%);
-    max-width: calc(100% - 1rem);
+    /* leaves the corner to the background button */
+    max-width: calc(100% - 15rem);
     padding: 0 0.7rem;
     border-radius: 0.9rem;
     background: var(--yabbe-ui-bg);
@@ -317,6 +336,66 @@
     overflow: hidden;
     text-overflow: ellipsis;
     pointer-events: none;
+}
+
+/* ---- the list of boxes ---- */
+
+/* between the toolbar and the background button */
+.yabbe-list {
+    display: none;
+    position: absolute;
+    top: 2.7rem;
+    right: 0.5rem;
+    bottom: 2.4rem;
+    width: min(13rem, 30%);
+    box-sizing: border-box;
+    padding: 0.3rem;
+    flex-direction: column;
+    gap: 0.2rem;
+    border: 1px solid var(--yabbe-ui-border);
+    border-radius: 0.5rem;
+    background: var(--yabbe-ui-bg);
+    overflow-y: auto;
+}
+.yabbe-active .yabbe-list {
+    display: flex;
+}
+.yabbe-list:empty::before {
+    content: "No boxes yet";
+    padding: 0.2rem 0.3rem;
+    color: var(--text-soft, #aaa);
+    font-size: 0.75rem;
+}
+.yabbe-list-item {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    width: 100%;
+    padding: 0.2rem 0.4rem 0.2rem 0.2rem;
+    border: 1px solid transparent;
+    border-radius: 0.35rem;
+    background: transparent;
+    color: var(--text, #e4e4e4);
+    font-size: 0.8rem;
+    line-height: 1.3rem;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.yabbe-list-item .yabbe-num {
+    border-radius: 3px;
+    background: var(--yabbe-color);
+    color: var(--yabbe-ink, #111);
+    font-size: 0.72rem;
+}
+.yabbe-list-item.yabbe-hovered {
+    border-color: var(--yabbe-ui-border);
+    background: color-mix(in srgb, var(--text, #e4e4e4) 8%, transparent);
+}
+.yabbe-list-item.yabbe-selected {
+    border-color: var(--emphasis, #7855e1);
+    background: color-mix(in srgb, var(--emphasis, #7855e1) 25%, transparent);
 }
 
 /* ---- the box editor ---- */
@@ -340,6 +419,14 @@
     flex-direction: column;
     gap: 0.4rem;
     animation: yabbe-pop 0.12s ease-out;
+}
+/* over its button, in the corner */
+.yabbe-editor.yabbe-background {
+    position: absolute;
+    right: 0.5rem;
+    bottom: 2.4rem;
+    max-width: calc(100% - 1rem);
+    z-index: 4;
 }
 @keyframes yabbe-pop {
     from { opacity: 0; transform: translateY(3px) scale(0.98); }
